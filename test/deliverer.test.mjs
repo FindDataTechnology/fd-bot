@@ -93,3 +93,26 @@ test("the delivery token travels as a bearer, never in the body", async () => {
   assert.equal(seen.headers.authorization, "Bearer tok-1");
   assert.ok(!JSON.stringify(JSON.parse(seen.body)).includes("tok-1"));
 });
+
+test("an idempotency key rides along so a replay cannot double-run a turn", async () => {
+  // A crash mid-delivery is replayed on boot; the subscriber needs a stable key
+  // to collapse the duplicate. Without it, "do not lose the message" would turn
+  // into "say it twice".
+  let seen = null;
+  const d = createDeliverer({
+    timeoutMs: 200,
+    maxAttempts: 1,
+    log: quiet,
+    fetchImpl: async (url, init) => {
+      seen = init;
+      return new Response("ok", { status: 200 });
+    },
+  });
+  await d.deliver({
+    envelope: { text: "hi" },
+    subscriberUrl: "http://sub.test/h",
+    deliveryToken: "tok",
+    idempotencyKey: "b_1:msg-1",
+  });
+  assert.equal(seen.headers["idempotency-key"], "b_1:msg-1");
+});

@@ -19,7 +19,7 @@ export function createDeliverer({ timeoutMs = 10_000, maxAttempts = 8, fetchImpl
    * Throws only on programmer error (missing subscriberUrl) — transport
    * failures are outcomes, not exceptions, because the caller must record them.
    */
-  async function deliver({ envelope, subscriberUrl, deliveryToken, onAttempt = null }) {
+  async function deliver({ envelope, subscriberUrl, deliveryToken, idempotencyKey = null, onAttempt = null }) {
     if (!subscriberUrl) throw new Error("subscriberUrl is required");
     let lastFailure = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -33,6 +33,10 @@ export function createDeliverer({ timeoutMs = 10_000, maxAttempts = 8, fetchImpl
             headers: {
               "content-type": "application/json",
               authorization: `Bearer ${deliveryToken}`,
+              // Retries (and a crash-then-resume replay) may deliver the same
+              // message twice. The subscriber dedupes on this key so a repeat
+              // does not start a second turn.
+              ...(idempotencyKey ? { "idempotency-key": String(idempotencyKey) } : {}),
             },
             body: JSON.stringify(envelope),
             signal: ctrl.signal,

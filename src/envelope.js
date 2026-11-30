@@ -33,6 +33,10 @@ export function buildEnvelope({ bindingId, platform, message, tickets }) {
     senderId: msg.senderId == null ? null : String(msg.senderId),
     senderName: msg.senderName == null ? null : String(msg.senderName),
     text: String(msg.text ?? ""),
+    // "incoming" = the external party spoke; "outgoing" = a human agent on the
+    // platform replied. Never defaulted: an absent value means the platform has
+    // no direction concept (or an older adapter).
+    direction: msg.direction ?? null,
     media: media.map((item, index) => ({
       kind: item.kind,
       url: platformMessageId

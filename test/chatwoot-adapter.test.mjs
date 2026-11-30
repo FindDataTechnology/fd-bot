@@ -94,7 +94,24 @@ test("chatwoot: assignee is carried for both a human agent and a bot", () => {
 });
 
 test("chatwoot: our own outgoing reply is ignored (no echo loop)", () => {
-  assert.deepEqual(parseCallback(req(messagePayload({ message_type: "outgoing" }))), { message: null });
+  assert.deepEqual(
+    parseCallback(req(messagePayload({ message_type: "outgoing", sender: { id: 1, name: "Bot", type: "agent_bot" } }))),
+    { message: null },
+  );
+});
+
+test("chatwoot: a human agent's outgoing reply is delivered as direction=outgoing", () => {
+  const { message } = parseCallback(
+    req(messagePayload({ message_type: "outgoing", sender: { id: 5, name: "Agent", type: "user" } })),
+  );
+  assert.equal(message.direction, "outgoing");
+  assert.equal(message.chatKey, "3:12");
+  assert.equal(message.text, "hello");
+});
+
+test("chatwoot: an incoming message is direction=incoming", () => {
+  const { message } = parseCallback(req(messagePayload()));
+  assert.equal(message.direction, "incoming");
 });
 
 test("chatwoot: a private note and a non-message event are ignored", () => {

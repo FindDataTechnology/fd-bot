@@ -59,8 +59,14 @@ export function parseCallback({ raw, headers, credentials }) {
   // Only a freshly created message is a thing to answer. Status/open/close
   // events describe the desk, not a person speaking.
   if (body.event !== "message_created") return { message: null };
-  // The echo-loop guard: our own replies come back as `outgoing`. Never re-enter.
-  if (body.message_type !== "incoming") return { message: null };
+  // Incoming = the visitor speaking. Outgoing carries BOTH our own bot replies
+  // (sender.type "agent_bot") and a human agent's reply (sender.type "user").
+  // The first must never re-enter (echo loop); the second is the human console
+  // speaking and is delivered to the subscriber marked `direction:"outgoing"`
+  // so it can be relayed back to the originating channel.
+  const incoming = body.message_type === "incoming";
+  const humanOutgoing = body.message_type === "outgoing" && body.sender?.type === "user";
+  if (!incoming && !humanOutgoing) return { message: null };
   // Private notes are agents talking to each other, not to the customer.
   if (body.private === true) return { message: null };
   const text = typeof body.content === "string" ? body.content.trim() : "";
@@ -82,6 +88,7 @@ export function parseCallback({ raw, headers, credentials }) {
       text,
       media: [],
       platformMessageId: body.id == null ? null : String(body.id),
+      direction: incoming ? "incoming" : "outgoing",
       // A Chatwoot conversation is one contact and the agents serving them —
       // there is no room/group semantics to distinguish.
       chatType: "single",

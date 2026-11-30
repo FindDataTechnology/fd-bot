@@ -17,6 +17,9 @@ RUN npm ci --omit=dev --no-audit --no-fund || npm install --omit=dev --no-audit 
 
 COPY src ./src
 COPY migrations ./migrations
+# Ops scripts ship with the service: tenant token issuance and the backfill run
+# against the SAME database the pod uses, which is only reachable in-cluster.
+COPY scripts ./scripts
 
 # Runs unprivileged. The data dir is a PVC mounted at /data; create it owned by
 # `node` so the acceptance queue is writable without root.

@@ -50,9 +50,24 @@ function shape({ id, platform, tenantId, credentials, subscriberUrl, deliveryTok
   };
 }
 
+function bump(stats, id, { inbound = 0, outbound = 0, outboundFailed = 0, reset = false, error = null }) {
+  const cur = stats.get(id) ?? { inbound: 0, outbound: 0, outboundFailed: 0, consecutiveFail: 0, lastError: null, updatedAt: null };
+  const next = {
+    inbound: cur.inbound + inbound,
+    outbound: cur.outbound + outbound,
+    outboundFailed: cur.outboundFailed + outboundFailed,
+    consecutiveFail: reset ? 0 : outboundFailed ? cur.consecutiveFail + 1 : cur.consecutiveFail,
+    lastError: outboundFailed ? error : cur.lastError,
+    updatedAt: Date.now(),
+  };
+  stats.set(id, next);
+  return next;
+}
+
 export function createMemoryStore() {
   const rows = new Map();
   const tenantTokens = new Map();
+  const stats = new Map();
   return {
     kind: "memory",
     async migrate() {},
@@ -109,6 +124,30 @@ export function createMemoryStore() {
       if (!row || row.revokedAt) return false;
       row.revokedAt = Date.now();
       return true;
+    },
+    async findByCallback(platform, secret) {
+      for (const row of rows.values()) {
+        if (!row.disabledAt && row.platform === platform && tokenMatches(secret, row.callbackSecret)) return row;
+      }
+      return null;
+    },
+    async bumpInbound(id) { bump(stats, String(id), { inbound: 1 }); },
+    async recordSend(id, { ok, error = null }) {
+      bump(stats, String(id), ok ? { outbound: 1, reset: true } : { outboundFailed: 1, error });
+    },
+    async statsOf(id) { return stats.get(String(id)) ?? { inbound: 0, outbound: 0, outboundFailed: 0, consecutiveFail: 0, lastError: null, updatedAt: null }; },
+    async statsByTenant(tenantId) {
+      const out = { inbound: 0, outbound: 0, outboundFailed: 0, bindings: 0 };
+      for (const row of rows.values()) {
+        if (row.tenantId !== tenantId) continue;
+        const st = stats.get(row.id);
+        if (!st) continue;
+        out.bindings += 1;
+        out.inbound += st.inbound;
+        out.outbound += st.outbound;
+        out.outboundFailed += st.outboundFailed;
+      }
+      return out;
     },
     async close() {},
   };
@@ -196,6 +235,64 @@ export async function createPgStore({ connectionString, credentialKey, migrate =
         [tenantId, Date.now()],
       );
       return rowCount > 0;
+    },
+    async findByCallback(platform, secret) {
+      // Indexed lookup (migration 003). The callback path used to list every
+      // binding on every inbound message.
+      const { rows } = await pool.query(
+        "SELECT * FROM fd_bot_bindings WHERE platform = $1 AND callback_secret = $2 AND disabled_at IS NULL",
+        [platform, secret],
+      );
+      return rows.length ? rowOf(rows[0]) : null;
+    },
+    async bumpInbound(id) {
+      await pool.query(
+        `INSERT INTO fd_bot_binding_stats (binding_id, inbound, updated_at) VALUES ($1, 1, $2)
+         ON CONFLICT (binding_id) DO UPDATE SET inbound = fd_bot_binding_stats.inbound + 1, updated_at = EXCLUDED.updated_at`,
+        [String(id), Date.now()],
+      );
+    },
+    async recordSend(id, { ok, error = null }) {
+      if (ok) {
+        await pool.query(
+          `INSERT INTO fd_bot_binding_stats (binding_id, outbound, consecutive_fail, updated_at) VALUES ($1, 1, 0, $2)
+           ON CONFLICT (binding_id) DO UPDATE SET outbound = fd_bot_binding_stats.outbound + 1, consecutive_fail = 0, last_error = NULL, updated_at = EXCLUDED.updated_at`,
+          [String(id), Date.now()],
+        );
+      } else {
+        await pool.query(
+          `INSERT INTO fd_bot_binding_stats (binding_id, outbound_failed, consecutive_fail, last_error, updated_at) VALUES ($1, 1, 1, $2, $3)
+           ON CONFLICT (binding_id) DO UPDATE SET outbound_failed = fd_bot_binding_stats.outbound_failed + 1,
+             consecutive_fail = fd_bot_binding_stats.consecutive_fail + 1, last_error = EXCLUDED.last_error, updated_at = EXCLUDED.updated_at`,
+          [String(id), String(error ?? "").slice(0, 300), Date.now()],
+        );
+      }
+    },
+    async statsOf(id) {
+      const { rows } = await pool.query("SELECT * FROM fd_bot_binding_stats WHERE binding_id = $1", [String(id)]);
+      if (!rows.length) return { inbound: 0, outbound: 0, outboundFailed: 0, consecutiveFail: 0, lastError: null, updatedAt: null };
+      const r = rows[0];
+      return {
+        inbound: Number(r.inbound),
+        outbound: Number(r.outbound),
+        outboundFailed: Number(r.outbound_failed),
+        consecutiveFail: Number(r.consecutive_fail),
+        lastError: r.last_error,
+        updatedAt: Number(r.updated_at),
+      };
+    },
+    async statsByTenant(tenantId) {
+      const { rows } = await pool.query(
+        `SELECT COALESCE(SUM(s.inbound),0)::bigint AS inbound,
+                COALESCE(SUM(s.outbound),0)::bigint AS outbound,
+                COALESCE(SUM(s.outbound_failed),0)::bigint AS failed,
+                COUNT(*)::int AS bindings
+           FROM fd_bot_bindings b JOIN fd_bot_binding_stats s ON s.binding_id = b.id
+          WHERE b.tenant_id = $1 AND b.disabled_at IS NULL`,
+        [tenantId],
+      );
+      const r = rows[0] ?? {};
+      return { inbound: Number(r.inbound ?? 0), outbound: Number(r.outbound ?? 0), outboundFailed: Number(r.failed ?? 0), bindings: Number(r.bindings ?? 0) };
     },
     async close() {
       await pool.end();

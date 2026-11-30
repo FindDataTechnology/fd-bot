@@ -120,7 +120,11 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
     const row = await store.get(req.params.id);
     if (!row || row.disabledAt || !visible(req, row)) return res.status(404).json({ error: "not found" });
     const adapter = registry.get(row.platform);
-    res.json({ ...toPublic(row, { adapter }), health: connections.stateOf(row.id) });
+    res.json({
+      ...toPublic(row, { adapter }),
+      health: connections.stateOf(row.id),
+      stats: (await store.statsOf?.(row.id)) ?? null,
+    });
   });
 
   // Retire a binding. Added after a real incident (2026-11-20): a long-connection
@@ -183,12 +187,35 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
     }
     try {
       await transport.sendText(chatKey, text);
+      await store.recordSend?.(row.id, { ok: true });
       return res.json({ ok: true });
     } catch (err) {
       const failure = classifyFailure(err);
       log.warn(`[send] binding ${row.id} (${row.platform}) failed as ${failure}: ${err.message}`);
+      await store.recordSend?.(row.id, { ok: false, error: err.message });
+      // A channel that keeps failing is disabled instead of quietly eating
+      // every message; the next send says so explicitly.
+      const stats = await store.statsOf?.(row.id);
+      const limit = Number(process.env.FD_BOT_SEND_FAIL_LIMIT ?? 5);
+      if (stats && limit > 0 && stats.consecutiveFail >= limit) {
+        await connections.stopBinding(row.id).catch(() => {});
+        await store.disable(row.id);
+        log.warn(`[send] binding ${row.id} disabled after ${stats.consecutiveFail} consecutive failures`);
+        return res.status(409).json({ ok: false, error: "binding disabled", reason: "repeated send failures", failure, detail: describeFailure(failure, err.message), consecutiveFail: stats.consecutiveFail });
+      }
       return res.status(200).json({ ok: false, failure, detail: describeFailure(failure, err.message) });
     }
+  });
+
+  // Per-tenant traffic counters. Billing still belongs to the caller; this only
+  // says how much each channel carried. A tenant token can read only itself.
+  app.get("/v1/usage", apiAuth, async (req, res) => {
+    const tenantId = req.auth.role === "tenant"
+      ? req.auth.tenantId
+      : (typeof req.query.tenant === "string" && req.query.tenant ? req.query.tenant : null);
+    if (!tenantId) return res.status(400).json({ error: "tenant is required for an admin key" });
+    const totals = (await store.statsByTenant?.(tenantId)) ?? { inbound: 0, outbound: 0, outboundFailed: 0, bindings: 0 };
+    res.json({ tenantId, ...totals });
   });
 
   // Short-lived media fetch. The ticket IS the authority: it names one item of
@@ -230,9 +257,7 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
   const callbackHandler = async (req, res) => {
     const adapter = registry.get(req.params.platform);
     if (!adapter) return res.status(404).json({ error: "unknown platform" });
-    const binding = (await store.list()).find(
-      (b) => b.platform === adapter.platform && tokenMatches(req.params.secret, b.callbackSecret),
-    );
+    const binding = await store.findByCallback(adapter.platform, req.params.secret);
     if (!binding) return res.status(403).json({ error: "no binding matches this callback" });
     if (!adapter.parseCallback) return res.status(501).json({ error: "platform has no callback parser" });
 
@@ -255,6 +280,9 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
 
     try {
       await connections.ingest(binding, parsed.message);
+      // Inbound is counted only after the message is on disk — a callback we
+      // asked the platform to retry is not traffic yet.
+      await store.bumpInbound?.(binding.id);
     } catch (err) {
       // Persist failed → ask the platform to retry rather than acking a message
       // that is not on disk.

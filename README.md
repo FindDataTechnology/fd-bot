@@ -145,6 +145,29 @@ Pod 与 PG 都钉在同一台工作节点（当日磁盘余量最大的一台，
 
 端口 31915 在 `fd-infra-deploy/PORTS.md` 是**预留**值，apply 前须重做全集群枚举 + 节点 nc 双验。
 
+## 租户（self-serve-channel-onboarding）
+
+每条 binding 属于且只属于一个租户（`fd_bot_bindings.tenant_id`）。调用方有两种凭据：
+
+| 凭据 | 作用域 | 用途 |
+|---|---|---|
+| `FD_BOT_API_TOKEN` | 全部租户 | 部署内应急/运维；兼容窗内保留，租户面不应用它 |
+| 租户 token（`fd_bot_tenant_tokens`） | 仅该租户 | 正常调用：建/读/删/发，越权一律与「不存在」同形 |
+
+租户 token 只存 sha256，明文只在签发时打印一次：
+
+```bash
+FD_BOT_DATABASE_URL=... node scripts/issue-tenant-token.mjs --tenant acme   # 签发（覆盖旧值）
+FD_BOT_DATABASE_URL=... node scripts/issue-tenant-token.mjs --tenant acme --revoke
+```
+
+历史 binding 没有租户时**不可用**，且不会被猜着归属。回填只认点名：
+
+```bash
+FD_BOT_DATABASE_URL=... node scripts/backfill-tenant.mjs --tenant acme --bindings b_1,b_2   # 默认 dry-run
+FD_BOT_DATABASE_URL=... node scripts/backfill-tenant.mjs --tenant acme --bindings b_1,b_2 --apply
+```
+
 ## 不做
 
 - 不做「平台无关的统一富消息模型」。统一到信封这一层就停。

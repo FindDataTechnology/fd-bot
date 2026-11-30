@@ -29,20 +29,37 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
   //   · 挂在 json 解析器**之前**：body 里是告警正文与 binding 凭据，
   //     先解析再验等于让未鉴权的请求把内容送进内存与日志路径（design D3）。
   const PROTECTED = ["/v1/bindings", "/v1/send"];
-  const apiAuth = (req, res, next) => {
+  //
+  // Two callers are accepted: the deployment key (admin, compatibility window)
+  // and a per-tenant token. The tenant token decides scope — a caller can never
+  // name someone else's tenant in the body and get it.
+  const apiAuth = async (req, res, next) => {
     const expected = String(cfg.apiToken || "");
+    const m = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || "").trim());
+    const given = m ? m[1].trim() : "";
+    if (given) {
+      if (expected && tokenMatches(given, expected)) {
+        req.auth = { role: "admin", tenantId: null };
+        return next();
+      }
+      const tenantId = await store.tenantForToken(given);
+      if (tenantId) {
+        req.auth = { role: "tenant", tenantId };
+        return next();
+      }
+    }
     if (!expected) {
       return res.status(503).json({
         error: "this endpoint requires FD_BOT_API_TOKEN, which this deployment has not set",
       });
     }
-    const m = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || "").trim());
     // 缺失与错误同形（同为 401）：不泄露「token 存在但错」。
-    if (!m || !tokenMatches(m[1].trim(), expected)) {
-      return res.status(401).set("WWW-Authenticate", "Bearer").json({ error: "unauthorized" });
-    }
-    next();
+    return res.status(401).set("WWW-Authenticate", "Bearer").json({ error: "unauthorized" });
   };
+
+  // A row the caller may see. Cross-tenant access answers exactly like a missing
+  // row, so a caller cannot probe for the existence of another tenant's channel.
+  const visible = (req, row) => Boolean(req.auth) && (req.auth.role === "admin" || row.tenantId === req.auth.tenantId);
 
   app.get("/health", (req, res) => {
     res.json({ ok: true, bindings: connections.entries.size });
@@ -54,7 +71,11 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
   });
 
   app.post("/v1/bindings", apiAuth, json, async (req, res) => {
-    const { platform, credentials, subscriberUrl, inboundMode, label, deliveryToken } = req.body ?? {};
+    const { platform, tenantId, credentials, subscriberUrl, inboundMode, label, deliveryToken } = req.body ?? {};
+    // Naming another tenant is indistinguishable from "no such target".
+    if (req.auth.role === "tenant" && typeof tenantId === "string" && tenantId.trim() && tenantId.trim() !== req.auth.tenantId) {
+      return res.status(404).json({ error: "not found" });
+    }
     const adapter = registry.get(String(platform ?? ""));
     if (!adapter) return res.status(400).json({ error: `unknown platform "${platform}"` });
     if (!credentials || typeof credentials !== "object") {
@@ -82,6 +103,9 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
 
     const row = await store.create({
       platform: adapter.platform,
+      // A tenant token fixes the tenant; an admin key may name one in the body.
+      tenantId: req.auth.role === "tenant" ? req.auth.tenantId
+        : (typeof tenantId === "string" && tenantId.trim() ? tenantId.trim() : null),
       credentials,
       subscriberUrl: String(subscriberUrl),
       inboundMode: mode,
@@ -94,7 +118,7 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
 
   app.get("/v1/bindings/:id", apiAuth, async (req, res) => {
     const row = await store.get(req.params.id);
-    if (!row || row.disabledAt) return res.status(404).json({ error: "not found" });
+    if (!row || row.disabledAt || !visible(req, row)) return res.status(404).json({ error: "not found" });
     const adapter = registry.get(row.platform);
     res.json({ ...toPublic(row, { adapter }), health: connections.stateOf(row.id) });
   });
@@ -107,7 +131,7 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
   // operator's audit both reference it by id.
   app.delete("/v1/bindings/:id", apiAuth, async (req, res) => {
     const row = await store.get(req.params.id);
-    if (!row || row.disabledAt) return res.status(404).json({ error: "not found" });
+    if (!row || row.disabledAt || !visible(req, row)) return res.status(404).json({ error: "not found" });
     // Stop the connection BEFORE marking it disabled: a disabled row whose socket
     // is still open would keep receiving messages nobody is allowed to ask about.
     await connections.stopBinding(row.id);
@@ -120,7 +144,12 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
   // List active bindings — needed to FIND duplicates, which the incident showed
   // is not something an operator can do from outside.
   app.get("/v1/bindings", apiAuth, async (req, res) => {
-    const rows = await store.list();
+    // A tenant token can only ever list its own; an admin key may narrow with
+    // ?tenant= but defaults to everything.
+    const scope = req.auth.role === "tenant"
+      ? { tenantId: req.auth.tenantId }
+      : (typeof req.query.tenant === "string" && req.query.tenant ? { tenantId: req.query.tenant } : {});
+    const rows = await store.list(scope);
     res.json(
       rows.map((row) => ({
         ...toPublic(row, { adapter: registry.get(row.platform) }),
@@ -135,7 +164,7 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
       return res.status(400).json({ error: "bindingId, chatKey and text are required" });
     }
     const row = await store.get(String(bindingId));
-    if (!row || row.disabledAt) return res.status(404).json({ error: "unknown binding" });
+    if (!row || row.disabledAt || !visible(req, row)) return res.status(404).json({ error: "unknown binding" });
     const adapter = registry.get(row.platform);
     if (!adapter) return res.status(409).json({ error: `platform "${row.platform}" has no adapter` });
     if (adapter.outbound.mode === "none") {

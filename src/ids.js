@@ -6,6 +6,10 @@ export const newId = (prefix) =>
 
 export const newToken = () => crypto.randomBytes(24).toString("base64url");
 
+/** One-way hash for stored caller credentials: the plaintext is shown once. */
+export const hashToken = (token) =>
+  crypto.createHash("sha256").update(String(token ?? "")).digest("hex");
+
 /** Constant-time string compare that never throws on length mismatch. */
 export function tokenMatches(given, expected) {
   const a = Buffer.from(String(given ?? ""));

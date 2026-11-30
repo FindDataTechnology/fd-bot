@@ -7,7 +7,7 @@
 // `toPublic()` is the ONLY function that turns a row into a response body, and
 // it deliberately drops the credential blob and the delivery token. Keeping one
 // such function is what makes "credentials never leave the service" greppable.
-import { newId, newToken } from "./ids.js";
+import { hashToken, newId, newToken, tokenMatches } from "./ids.js";
 import { encryptCredentials, decryptCredentials } from "./credentials.js";
 
 export function toPublic(row, { adapter = null } = {}) {
@@ -15,6 +15,9 @@ export function toPublic(row, { adapter = null } = {}) {
   return {
     id: row.id,
     platform: row.platform,
+    // Whose channel this is. Returned because the caller asking already owns it;
+    // it is an account identifier, not a secret.
+    tenantId: row.tenantId ?? null,
     label: row.label ?? null,
     inboundMode: row.inboundMode,
     // Shape only: which fields the operator has filled in. Never values.
@@ -31,10 +34,11 @@ export function toPublic(row, { adapter = null } = {}) {
   };
 }
 
-function shape({ id, platform, credentials, subscriberUrl, deliveryToken, callbackSecret, inboundMode, label, createdAt, disabledAt }) {
+function shape({ id, platform, tenantId, credentials, subscriberUrl, deliveryToken, callbackSecret, inboundMode, label, createdAt, disabledAt }) {
   return {
     id,
     platform,
+    tenantId: tenantId ?? null,
     credentials,
     subscriberUrl,
     deliveryToken,
@@ -48,6 +52,7 @@ function shape({ id, platform, credentials, subscriberUrl, deliveryToken, callba
 
 export function createMemoryStore() {
   const rows = new Map();
+  const tenantTokens = new Map();
   return {
     kind: "memory",
     async migrate() {},
@@ -55,10 +60,11 @@ export function createMemoryStore() {
     // the one that must survive a disk being read, and it encrypts at rest
     // (credentials.js). Round-tripping the cipher here would only add a failure
     // mode that no deployment exercises — the crypto has its own test.
-    async create({ platform, credentials, subscriberUrl, inboundMode, label, deliveryToken: given }) {
+    async create({ platform, tenantId, credentials, subscriberUrl, inboundMode, label, deliveryToken: given }) {
       const row = shape({
         id: newId("b"),
         platform,
+        tenantId: tenantId ?? null,
         credentials: { ...credentials },
         subscriberUrl,
         // The subscriber owns the token it will check, so it may supply one.
@@ -75,13 +81,33 @@ export function createMemoryStore() {
     async get(id) {
       return rows.get(id) ?? null;
     },
-    async list() {
-      return [...rows.values()].filter((r) => !r.disabledAt);
+    async list({ tenantId } = {}) {
+      return [...rows.values()].filter(
+        (r) => !r.disabledAt && (tenantId === undefined || r.tenantId === tenantId),
+      );
     },
     async disable(id) {
       const row = rows.get(id);
       if (!row) return false;
       row.disabledAt = Date.now();
+      return true;
+    },
+    async issueTenantToken(tenantId) {
+      const token = newToken();
+      tenantTokens.set(tenantId, { hash: hashToken(token), createdAt: Date.now(), revokedAt: null });
+      return { tenantId, token };
+    },
+    async tenantForToken(token) {
+      const hash = hashToken(token);
+      for (const [tenantId, row] of tenantTokens) {
+        if (!row.revokedAt && tokenMatches(hash, row.hash)) return tenantId;
+      }
+      return null;
+    },
+    async revokeTenantToken(tenantId) {
+      const row = tenantTokens.get(tenantId);
+      if (!row || row.revokedAt) return false;
+      row.revokedAt = Date.now();
       return true;
     },
     async close() {},
@@ -99,6 +125,7 @@ export async function createPgStore({ connectionString, credentialKey, migrate =
     shape({
       id: r.id,
       platform: r.platform,
+      tenantId: r.tenant_id ?? null,
       credentials: decryptCredentials(credentialKey, r.credentials),
       subscriberUrl: r.subscriber_url,
       deliveryToken: r.delivery_token,
@@ -114,29 +141,59 @@ export async function createPgStore({ connectionString, credentialKey, migrate =
     async migrate() {
       await runMigrations(pool);
     },
-    async create({ platform, credentials, subscriberUrl, inboundMode, label, deliveryToken: given }) {
+    async create({ platform, tenantId, credentials, subscriberUrl, inboundMode, label, deliveryToken: given }) {
       const id = newId("b");
       const deliveryToken = given || newToken();
       const callbackSecret = newToken();
+      const createdAt = Date.now();
       await pool.query(
-        `INSERT INTO fd_bot_bindings (id, platform, credentials, subscriber_url, delivery_token, callback_secret, inbound_mode, label, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [id, platform, encryptCredentials(credentialKey, credentials), subscriberUrl, deliveryToken, callbackSecret, inboundMode, label ?? null, Date.now()],
+        `INSERT INTO fd_bot_bindings (id, platform, tenant_id, credentials, subscriber_url, delivery_token, callback_secret, inbound_mode, label, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [id, platform, tenantId ?? null, encryptCredentials(credentialKey, credentials), subscriberUrl, deliveryToken, callbackSecret, inboundMode, label ?? null, createdAt],
       );
-      return shape({ id, platform, credentials, subscriberUrl, deliveryToken, callbackSecret, inboundMode, label, createdAt: Date.now() });
+      return shape({ id, platform, tenantId: tenantId ?? null, credentials, subscriberUrl, deliveryToken, callbackSecret, inboundMode, label, createdAt });
     },
     async get(id) {
       const { rows } = await pool.query("SELECT * FROM fd_bot_bindings WHERE id = $1", [id]);
       return rows.length ? rowOf(rows[0]) : null;
     },
-    async list() {
-      const { rows } = await pool.query("SELECT * FROM fd_bot_bindings WHERE disabled_at IS NULL ORDER BY created_at");
+    async list({ tenantId } = {}) {
+      const { rows } = tenantId === undefined
+        ? await pool.query("SELECT * FROM fd_bot_bindings WHERE disabled_at IS NULL ORDER BY created_at")
+        : await pool.query("SELECT * FROM fd_bot_bindings WHERE disabled_at IS NULL AND tenant_id = $1 ORDER BY created_at", [tenantId]);
       return rows.map(rowOf);
     },
     async disable(id) {
       const { rowCount } = await pool.query(
         "UPDATE fd_bot_bindings SET disabled_at = $2 WHERE id = $1 AND disabled_at IS NULL",
         [id, Date.now()],
+      );
+      return rowCount > 0;
+    },
+    async issueTenantToken(tenantId) {
+      const token = newToken();
+      await pool.query(
+        `INSERT INTO fd_bot_tenant_tokens (tenant_id, token_hash, created_at, revoked_at)
+         VALUES ($1,$2,$3,NULL)
+         ON CONFLICT (tenant_id) DO UPDATE SET token_hash = EXCLUDED.token_hash, created_at = EXCLUDED.created_at, revoked_at = NULL`,
+        [tenantId, hashToken(token), Date.now()],
+      );
+      return { tenantId, token };
+    },
+    async tenantForToken(token) {
+      // Direct lookup by hash: thousands of tenants must not mean a full scan on
+      // every API call. The stored value is the hash, so a DB dump yields no
+      // usable token.
+      const { rows } = await pool.query(
+        "SELECT tenant_id FROM fd_bot_tenant_tokens WHERE token_hash = $1 AND revoked_at IS NULL",
+        [hashToken(token)],
+      );
+      return rows.length ? rows[0].tenant_id : null;
+    },
+    async revokeTenantToken(tenantId) {
+      const { rowCount } = await pool.query(
+        "UPDATE fd_bot_tenant_tokens SET revoked_at = $2 WHERE tenant_id = $1 AND revoked_at IS NULL",
+        [tenantId, Date.now()],
       );
       return rowCount > 0;
     },
@@ -151,8 +208,12 @@ async function runMigrations(pool) {
   const { fileURLToPath } = await import("node:url");
   const path = await import("node:path");
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const sql = readFileSync(path.join(here, "..", "migrations", "001-bindings.sql"), "utf8");
-  await pool.query(sql);
+  const dir = path.join(here, "..", "migrations");
+  const files = (await import("node:fs")).readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  for (const f of files) {
+    const sql = readFileSync(path.join(dir, f), "utf8");
+    await pool.query(sql);
+  }
 }
 
 export async function createStore(cfg) {

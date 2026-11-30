@@ -51,6 +51,7 @@ async function boot(sendText) {
   return {
     base: `http://127.0.0.1:${server.address().port}`,
     store,
+    connections,
     async close() { await new Promise((r) => server.close(r)); rmSync(dataDir, { recursive: true, force: true }); },
   };
 }
@@ -113,6 +114,24 @@ test("repeated send failures disable the channel with an explicit 409", async ()
 
     const after = await post(`${t.base}/v1/send`, { bindingId: created.id, chatKey: "c", text: "hi" }, bearer(acme));
     assert.equal(after.status, 404, "a disabled binding is gone, not silently retried");
+  } finally {
+    await t.close();
+  }
+});
+
+test("inbound is counted for BOTH inbound shapes (the ingest funnel)", async () => {
+  // Long-connection platforms never touch the HTTP callback route; counting in
+  // the route would have left every WeCom-智能机器人 message invisible to usage.
+  const t = await boot(async () => {});
+  try {
+    const acme = (await t.store.issueTenantToken("acme")).token;
+    const created = await (await post(`${t.base}/v1/bindings`, {
+      platform: "stub", credentials: { token: "t" }, subscriberUrl: "http://subscriber.invalid/x",
+    }, bearer(acme))).json();
+    const row = await t.store.get(created.id);
+    await t.connections.ingest(row, { platformMessageId: `m-${Date.now()}`, chatKey: "c", text: "hello" });
+    const stats = await t.store.statsOf(created.id);
+    assert.equal(stats.inbound, 1);
   } finally {
     await t.close();
   }

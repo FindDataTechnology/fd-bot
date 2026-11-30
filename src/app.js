@@ -280,9 +280,6 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
 
     try {
       await connections.ingest(binding, parsed.message);
-      // Inbound is counted only after the message is on disk — a callback we
-      // asked the platform to retry is not traffic yet.
-      await store.bumpInbound?.(binding.id);
     } catch (err) {
       // Persist failed → ask the platform to retry rather than acking a message
       // that is not on disk.

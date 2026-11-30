@@ -78,6 +78,10 @@ export function createConnectionManager({ store, registry, acceptance, deliverer
       log.info(`[ingest] duplicate ${key} on binding ${binding.id}; confirmed without re-delivering`);
       return { duplicate: true };
     }
+    // Counted here, once, for BOTH inbound shapes: the HTTP callback route and
+    // the long-connection transports call this same funnel. A duplicate replay
+    // is not traffic.
+    void store.bumpInbound?.(binding.id);
     // Deliberately not awaited by callers that must answer the platform fast.
     void deliverer
       .deliver({ envelope, subscriberUrl: binding.subscriberUrl, deliveryToken: binding.deliveryToken })

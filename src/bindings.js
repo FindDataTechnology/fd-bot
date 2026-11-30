@@ -139,10 +139,13 @@ export function createMemoryStore() {
     async statsByTenant(tenantId) {
       const out = { inbound: 0, outbound: 0, outboundFailed: 0, bindings: 0 };
       for (const row of rows.values()) {
-        if (row.tenantId !== tenantId) continue;
+        if (row.tenantId !== tenantId || row.disabledAt) continue;
+        // A binding with no traffic yet still IS a binding; only its counters
+        // are zero. Joining on stats alone reported "0 bindings" for a tenant
+        // that had channels but had not carried a message.
+        out.bindings += 1;
         const st = stats.get(row.id);
         if (!st) continue;
-        out.bindings += 1;
         out.inbound += st.inbound;
         out.outbound += st.outbound;
         out.outboundFailed += st.outboundFailed;
@@ -287,7 +290,7 @@ export async function createPgStore({ connectionString, credentialKey, migrate =
                 COALESCE(SUM(s.outbound),0)::bigint AS outbound,
                 COALESCE(SUM(s.outbound_failed),0)::bigint AS failed,
                 COUNT(*)::int AS bindings
-           FROM fd_bot_bindings b JOIN fd_bot_binding_stats s ON s.binding_id = b.id
+           FROM fd_bot_bindings b LEFT JOIN fd_bot_binding_stats s ON s.binding_id = b.id
           WHERE b.tenant_id = $1 AND b.disabled_at IS NULL`,
         [tenantId],
       );

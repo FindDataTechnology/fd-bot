@@ -69,11 +69,20 @@ test("a tenant reads its own traffic; another tenant's stays invisible", async (
     await post(`${t.base}/v1/send`, { bindingId: created.id, chatKey: "c", text: "hi" }, bearer(acme));
     await t.store.bumpInbound(created.id);
 
+    // A second channel with no traffic: it still counts as a binding, with
+    // zero counters. Reporting "0 bindings" for a tenant that has channels was
+    // the bug this pins.
+    await post(`${t.base}/v1/bindings`, {
+      platform: "stub",
+      credentials: { token: "t" },
+      subscriberUrl: "http://subscriber.invalid/y",
+    }, bearer(acme));
+
     const usage = await (await fetch(`${t.base}/v1/usage`, { headers: bearer(acme) })).json();
     assert.equal(usage.tenantId, "acme");
     assert.equal(usage.outbound, 1);
     assert.equal(usage.inbound, 1);
-    assert.equal(usage.bindings, 1);
+    assert.equal(usage.bindings, 2, "channels without traffic still count");
 
     const globex = (await t.store.issueTenantToken("globex")).token;
     const other = await (await fetch(`${t.base}/v1/usage`, { headers: bearer(globex) })).json();

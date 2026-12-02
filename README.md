@@ -1,56 +1,54 @@
 # fd-bot
 
-> **Part of the [Base line (寻数·壹座)](https://www.finddatatech.cloud/products/base) of [FindData](https://www.finddatatech.cloud)** — IM transport service: platform protocols and connections, nothing else.
+> **Part of the [Base line (寻数·壹座)](https://www.finddatatech.cloud/products/base)** — The full-featured agent workbench — compose, manage, iterate, and share your AI work on web, desktop, and private deployment.
 >
-> **[bot.finddatatech.cloud](https://bot.finddatatech.cloud/zh/)** · [中文](https://bot.finddatatech.cloud/zh/) / [English](https://bot.finddatatech.cloud/en/) · [Operations manual](docs/OPERATIONS.md) · [产品页](https://www.finddatatech.cloud/products/fd-bot)
+> [English](README.md) · [简体中文](README.zh-CN.md) · [bot.finddatatech.cloud](https://bot.finddatatech.cloud/en/) · [Operations manual](docs/OPERATIONS.md) · [Product page](https://www.finddatatech.cloud/products/base)
 
-外部 IM 的传输层。承接 `openspec/changes/adopt-fd-bot-transport`。
+The transport layer for external IM (instant messaging) platforms. Built from `openspec/changes/adopt-fd-bot-transport`.
 
-## 边界（一句话）
+## Boundary (one sentence)
 
-**fd-bot 知道「这个平台允许你做什么」，不知道「你要拿它做什么」。**
+**fd-bot knows "what this platform lets you do"; it does not know "what you want to do with it".**
 
-它持有平台凭据与连接、做验签与解密、把原生载荷规范化成一份信封、把发送结果分类后返回。
-它**不做**：房间、席位、会话归属、计费、话术、事件白名单、消息内容的业务解释。
+It holds platform credentials and connections, verifies signatures and decrypts, normalizes native payloads into an envelope, and classifies send results before returning them.
+It does **not** do rooms, seats, session ownership, billing, scripts, event whitelists, or business interpretation of message content.
 
-归属由调用方以**不透明** `bindingId` 声明；fd-bot 不解析这个标识的内部结构，也不推断它
-与用户、房间或租户的关系。
+Ownership is declared by the caller with an **opaque** `bindingId`; fd-bot does not parse that identifier's internal structure, nor infer its relationship to users, rooms, or tenants.
 
-## 为什么要有这一层
+## Why this layer exists
 
-见 `openspec/changes/adopt-fd-bot-transport/proposal.md`。三条：
+See `openspec/changes/adopt-fd-bot-transport/proposal.md`. Three reasons:
 
-1. 协议代码在 cell 镜像里 → 改一行要走出片链。
-2. 契约、实现、能力闸分处三地 → 新平台漏声明不会红（`add-mattermost-channel` 实测）。
-3. 每个 cell 各自连平台 → N 条长连接、N 份凭据、N 个断线重连状态机。
+1. Protocol code living in cell images → changing one line means walking the image-release chain.
+2. Contract, implementation, and capability gate in three places → a new platform's missing declaration goes undetected (`add-mattermost-channel` measured this).
+3. Each cell connecting to platforms itself → N long-lived connections, N credential copies, N reconnect state machines.
 
-## 跑起来
+## Run it
 
 ```bash
-npm start                        # 默认 :8791
+npm start                        # default :8791
 curl -s localhost:8791/health
 curl -s localhost:8791/v1/platforms
 ```
 
-当前是骨架：`/health`、`/v1/platforms`、`/v1/bindings`（CRUD 与能力）、`/v1/send`、
-受理队列与订阅者投递。平台适配器逐条落地（见 tasks 5.x / 7.x）。
+Currently a skeleton: `/health`, `/v1/platforms`, `/v1/bindings` (CRUD and capability), `/v1/send`, the intake queue, and subscriber delivery. Platform adapters land one by one (see tasks 5.x / 7.x).
 
-## 契约
+## Contract
 
 ```
 POST /v1/bindings      { platform, credentials, subscriberUrl, inboundMode? }
                        → 201 { id, platform, outbound:{mode,inbound}, inboundModes, health }
-GET  /v1/bindings/:id  → 200 同上 / 404
+GET  /v1/bindings/:id  → 200 same as above / 404
 GET  /v1/platforms     → 200 [{ platform, outbound, inboundModes }]
 POST /v1/send          { bindingId, chatKey, text }
                        → 200 { ok:true }
-                       → 200 { ok:false, failure, detail }   ← 平台判定，不是本服务故障
-                       → 404/400  ← 本服务侧的错误（未知 binding / 缺字段）
-POST /v1/callbacks/:platform/:secret   ← 平台回调入口（验签/解密后落盘再应答）
-GET  /v1/media/:token                  ← 短期取件地址（HMAC 票据，TTL 5 分钟）
+                       → 200 { ok:false, failure, detail }   ← platform verdict, not a service failure
+                       → 404/400  ← service-side errors (unknown binding / missing field)
+POST /v1/callbacks/:platform/:secret   ← platform callback entry (verify/decrypt, persist, then respond)
+GET  /v1/media/:token                  ← short-lived media fetch (HMAC ticket, TTL 5 minutes)
 ```
 
-事件信封（fd-bot → `subscriberUrl`，`Authorization: Bearer <deliveryToken>`）：
+Event envelope (fd-bot → `subscriberUrl`, `Authorization: Bearer <deliveryToken>`):
 
 ```json
 {
@@ -58,7 +56,7 @@ GET  /v1/media/:token                  ← 短期取件地址（HMAC 票据，TT
   "bindingId": "b_...",
   "chatKey": "wr...",
   "senderId": "zhangsan",
-  "senderName": "张三",
+  "senderName": "Zhang San",
   "text": "…",
   "media": [{ "kind": "image", "url": "https://…/v1/media/…", "mime": "image/jpeg" }],
   "platformMessageId": "1234567890",
@@ -66,16 +64,16 @@ GET  /v1/media/:token                  ← 短期取件地址（HMAC 票据，TT
 }
 ```
 
-调用方 2xx 即确认；非 2xx 或超时 → 退回队列重试（指数退避，上限后标记 failed）。
+A 2xx from the caller means acknowledged; non-2xx or timeout → return to the queue and retry (exponential backoff, marked failed after the cap).
 
 ## Adding a platform
 
-一个适配器是一个模块，导出五个必填字段：
+An adapter is one module exporting five required fields:
 
 ```js
 export default {
   platform: "wecom-bot",
-  outbound: { mode: "proactive-ip-gated", inbound: true }, // 四值枚举，见下
+  outbound: { mode: "proactive-ip-gated", inbound: true }, // four-value enum, see below
   inboundModes: ["callback", "long-connection"],
   credentialFields: [{ key: "botId", label: "Bot ID" }, { key: "secret", label: "Secret", secret: true }],
   createTransport(binding) {
@@ -90,47 +88,43 @@ export default {
 };
 ```
 
-`outbound.mode` 四值：
+`outbound.mode` has four values:
 
-| 值 | 含义 |
+| Value | Meaning |
 |---|---|
-| `url-keyed` | 凭据在 URL/body 里，无调用方 IP 白名单——换出口不受影响 |
-| `proactive-ip-gated` | 能主动发，但只从白名单 IP |
-| `passive-window` | 只能在一个近期入站打开的窗口内回复 |
-| `none` | 没有出流路径 |
+| `url-keyed` | Credentials in URL/body, no caller IP allowlist — changing egress has no effect |
+| `proactive-ip-gated` | Can send proactively, but only from allowlisted IPs |
+| `passive-window` | Can only reply within a window opened by a recent inbound message |
+| `none` | No outbound path |
 
-**声明不等于事实。** 能力闸（`npm test`）只保证「每个平台都声明了」，保证不了「声明为真」。
-每个平台落地时都要在真实出口上跑一次发送，把证据写进
-`openspec/changes/adopt-fd-bot-transport/tasks.md` 的对应任务。
+**Declaration is not fact.** The capability gate (`npm test`) only guarantees "every platform declared", not "the declaration is true". Each platform, when landed, must run one send on a real egress and write the evidence into the corresponding task in `openspec/changes/adopt-fd-bot-transport/tasks.md`.
 
-`outbound` 缺失或取值越界 = **服务起不来**（不是警告）。理由：一个能收不能寄的平台如果不
-响亮地失败，就会变成一个面板上写错的字，而没人知道。
+A missing or out-of-range `outbound` = **the service does not start** (not a warning). Reason: a platform that can receive but not send, if it fails quietly, becomes a wrong word on a panel that nobody notices.
 
-## 媒体
+## Media
 
-信封里给的是**取件地址**，不是字节。地址由 fd-bot 签发（HMAC，绑定 bindingId +
-platformMessageId，TTL 5 分钟，一次性），取件时按需从平台下载并解密。
+The envelope carries a **fetch address**, not bytes. The address is issued by fd-bot (HMAC, bound to bindingId + platformMessageId, TTL 5 minutes, one-time); fetching downloads and decrypts from the platform on demand.
 
-不接受调用方提供的任意 URL —— SSRF 面在服务内部关闭。
+Arbitrary caller-supplied URLs are rejected — the SSRF surface is closed inside the service.
 
-## 测试
+## Tests
 
 ```bash
 npm test        # node --test test/
 ```
 
-按工作区纪律，**执行类验证在 CI 跑**（`.github/workflows/test.yml`），本机只做静态检查。
+Per workspace discipline, **execution-class verification runs in CI** (`.github/workflows/test.yml`); locally only static checks.
 
-## 部署（cheap 集群）
+## Deployment (cheap cluster)
 
-清单**不在本仓**（2026-11-20 起：部署清单集中在部署仓，源仓不留副本）：
+Manifests are **not in this repo** (since 2026-11-20: deploy manifests are centralized in the deploy repo; source repos keep no copies):
 
 ```
 fd-infra-deploy/all-services/fd-bot/fd-bot.yaml    namespace + PG + Deployment + NodePort 31915
 fd-infra-deploy/argocd/app-fd-bot.yaml             ArgoCD Application
 ```
 
-先建 Secret（**不入仓**）：
+Create the Secret first (**not committed**):
 
 ```bash
 kubectl -n fd-bot create secret generic fd-bot-secrets \
@@ -139,37 +133,37 @@ kubectl -n fd-bot create secret generic fd-bot-secrets \
   --from-literal=credentialKey="$(openssl rand -base64 32)"
 ```
 
-单副本 + `Recreate`：受理队列在 local-path PVC 上，两个 pod 会抢同一个目录。
-绑定在 PG（durable）；连接状态不持久——长连接自己重连，受理队列补发期间到达的消息。
-Pod 与 PG 都钉在同一台工作节点（当日磁盘余量最大的一台，具体节点见运维台账）。
+Single replica + `Recreate`: the intake queue lives on a local-path PVC, and two pods would fight over the same directory.
+Bindings live in PG (durable); connection state is not persisted — long connections reconnect themselves, and the intake queue replays messages that arrived during the outage.
+The pod and PG are pinned to the same worker node (the one with the most disk headroom that day; see the ops ledger for the exact node).
 
-端口 31915 在 `fd-infra-deploy/PORTS.md` 是**预留**值，apply 前须重做全集群枚举 + 节点 nc 双验。
+Port 31915 is a **reserved** value in `fd-infra-deploy/PORTS.md`; before applying, redo a full-cluster enumeration + per-node `nc` double-check.
 
-## 租户（self-serve-channel-onboarding）
+## Tenancy (self-serve-channel-onboarding)
 
-每条 binding 属于且只属于一个租户（`fd_bot_bindings.tenant_id`）。调用方有两种凭据：
+Each binding belongs to exactly one tenant (`fd_bot_bindings.tenant_id`). Callers have two credential kinds:
 
-| 凭据 | 作用域 | 用途 |
+| Credential | Scope | Use |
 |---|---|---|
-| `FD_BOT_API_TOKEN` | 全部租户 | 部署内应急/运维，经 `x-fd-bot-internal-token` 头携带；租户面（`Authorization: Bearer`）不认它 |
-| 租户 token（`fd_bot_tenant_tokens`） | 仅该租户 | 正常调用：建/读/删/发，越权一律与「不存在」同形 |
+| `FD_BOT_API_TOKEN` | All tenants | In-deployment emergency/ops, carried via the `x-fd-bot-internal-token` header; the tenant surface (`Authorization: Bearer`) does not accept it |
+| Tenant token (`fd_bot_tenant_tokens`) | That tenant only | Normal calls: create/read/delete/send; unauthorized is indistinguishable from "does not exist" |
 
-租户 token 只存 sha256，明文只在签发时打印一次：
+Tenant tokens store only sha256; plaintext is printed once at issuance:
 
 ```bash
-FD_BOT_DATABASE_URL=... node scripts/issue-tenant-token.mjs --tenant acme   # 签发（覆盖旧值）
+FD_BOT_DATABASE_URL=... node scripts/issue-tenant-token.mjs --tenant acme   # issue (overwrites old)
 FD_BOT_DATABASE_URL=... node scripts/issue-tenant-token.mjs --tenant acme --revoke
 ```
 
-历史 binding 没有租户时**不可用**，且不会被猜着归属。回填只认点名：
+Historical bindings without a tenant are **unusable** and will not be guessed into one. Backfill accepts only explicit names:
 
 ```bash
-FD_BOT_DATABASE_URL=... node scripts/backfill-tenant.mjs --tenant acme --bindings b_1,b_2   # 默认 dry-run
+FD_BOT_DATABASE_URL=... node scripts/backfill-tenant.mjs --tenant acme --bindings b_1,b_2   # dry-run by default
 FD_BOT_DATABASE_URL=... node scripts/backfill-tenant.mjs --tenant acme --bindings b_1,b_2 --apply
 ```
 
-## 不做
+## Not doing
 
-- 不做「平台无关的统一富消息模型」。统一到信封这一层就停。
-- 不做插件热加载：新平台 = 发版 + 重启，已经比出片好一个数量级。
-- 不做房间/席位/计费/话术——那些在 paas。
+- No "platform-agnostic unified rich-message model". Unification stops at the envelope.
+- No plugin hot-loading: a new platform = release + restart, already an order of magnitude better than shipping images.
+- No rooms / seats / billing / scripts — those live in paas.

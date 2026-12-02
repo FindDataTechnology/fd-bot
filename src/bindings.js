@@ -96,6 +96,26 @@ export function createMemoryStore() {
     async get(id) {
       return rows.get(id) ?? null;
     },
+    // Onboarding converges on (tenant, platform): one live channel per pair.
+    async findActive({ platform, tenantId }) {
+      if (!platform || !tenantId) return null;
+      for (const row of rows.values()) {
+        if (!row.disabledAt && row.platform === platform && row.tenantId === tenantId) return row;
+      }
+      return null;
+    },
+    async updateCredentials(id, credentials) {
+      const row = rows.get(id);
+      if (!row || row.disabledAt) return null;
+      row.credentials = { ...credentials };
+      return row;
+    },
+    async rotateCallback(id) {
+      const row = rows.get(id);
+      if (!row || row.disabledAt) return null;
+      row.callbackSecret = newToken();
+      return row;
+    },
     async list({ tenantId } = {}) {
       return [...rows.values()].filter(
         (r) => !r.disabledAt && (tenantId === undefined || r.tenantId === tenantId),
@@ -197,6 +217,32 @@ export async function createPgStore({ connectionString, credentialKey, migrate =
     },
     async get(id) {
       const { rows } = await pool.query("SELECT * FROM fd_bot_bindings WHERE id = $1", [id]);
+      return rows.length ? rowOf(rows[0]) : null;
+    },
+    // Onboarding converges on (tenant, platform): one live channel per pair.
+    // Read-then-create is not atomic; two simultaneous first submissions can
+    // still race. shortcut: add a partial unique index when concurrent submits
+    // become real; the onboarding page submits one at a time today.
+    async findActive({ platform, tenantId }) {
+      if (!platform || !tenantId) return null;
+      const { rows } = await pool.query(
+        "SELECT * FROM fd_bot_bindings WHERE platform = $1 AND tenant_id = $2 AND disabled_at IS NULL ORDER BY created_at LIMIT 1",
+        [platform, tenantId],
+      );
+      return rows.length ? rowOf(rows[0]) : null;
+    },
+    async updateCredentials(id, credentials) {
+      const { rows } = await pool.query(
+        "UPDATE fd_bot_bindings SET credentials = $2 WHERE id = $1 AND disabled_at IS NULL RETURNING *",
+        [id, encryptCredentials(credentialKey, credentials)],
+      );
+      return rows.length ? rowOf(rows[0]) : null;
+    },
+    async rotateCallback(id) {
+      const { rows } = await pool.query(
+        "UPDATE fd_bot_bindings SET callback_secret = $2 WHERE id = $1 AND disabled_at IS NULL RETURNING *",
+        [id, newToken()],
+      );
       return rows.length ? rowOf(rows[0]) : null;
     },
     async list({ tenantId } = {}) {

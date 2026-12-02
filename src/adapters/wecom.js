@@ -15,6 +15,7 @@ import crypto from "node:crypto";
 import { fetchWithTimeout, PLATFORM_TIMEOUT_MS } from "../lib/http.js";
 import { tokenCache } from "../lib/token-cache.js";
 import { xmlField } from "../lib/xml.js";
+import { handshakeFailure } from "../failure.js";
 
 const BASE = process.env.WECOM_BASE_URL || "https://qyapi.weixin.qq.com";
 
@@ -90,6 +91,30 @@ function tokenFor(cred, fetchImpl) {
 }
 
 export const ENCODING_AES_KEY_FIELD = { key: "encodingAesKey", label: "EncodingAESKey", secret: true };
+
+/**
+ * Onboarding handshake: really call the platform once with the submitted
+ * credential. A key that cannot decode to 32 bytes can never verify a callback
+ * signature, so that is named as `bad-signature` before blaming the network.
+ */
+export async function verifyCredentials({ credentials, fetchImpl = null } = {}) {
+  try {
+    aesKey(credentials?.encodingAesKey);
+  } catch (err) {
+    throw handshakeFailure("bad-signature", err.message);
+  }
+  let res;
+  try {
+    const url = `${BASE}/cgi-bin/gettoken?corpid=${encodeURIComponent(credentials.corpId)}&corpsecret=${encodeURIComponent(credentials.corpSecret)}`;
+    res = await fetchWithTimeout(url, {}, { fetchImpl, timeoutMs: PLATFORM_TIMEOUT_MS });
+  } catch (err) {
+    throw handshakeFailure("unreachable", err.message);
+  }
+  const j = await res.json().catch(() => ({}));
+  if (j.errcode) throw handshakeFailure("invalid-credentials", `gettoken: ${j.errcode} ${j.errmsg ?? ""}`.trim());
+  if (!j.access_token) throw handshakeFailure("invalid-credentials", "gettoken returned no access_token");
+  return { ok: true };
+}
 
 /** Callback (GET handshake or POST message) → handshake echo | message | null. */
 export function parseCallback({ raw, query, method = "POST", credentials }) {
@@ -170,4 +195,5 @@ export default {
   ],
   createTransport,
   parseCallback,
+  verifyCredentials,
 };

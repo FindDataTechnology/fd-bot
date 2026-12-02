@@ -33,6 +33,16 @@ export function classifyFailure(err) {
   return "other";
 }
 
+// Onboarding handshake failures. Deliberately a separate vocabulary from send
+// failures: the operator action is "fix the credential you just typed", not
+// "change egress".
+export const HANDSHAKE_FAILURES = ["unreachable", "bad-signature", "invalid-credentials"];
+
+/** An adapter probe's stable signal; app.js turns `failure` into the response. */
+export function handshakeFailure(failure, detail) {
+  return Object.assign(new Error(detail), { failure });
+}
+
 /** Rendered once, next to the classification that produces it. */
 export function describeFailure(failure, fallbackDetail = "") {
   switch (failure) {

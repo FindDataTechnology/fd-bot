@@ -19,6 +19,7 @@
 import crypto from "node:crypto";
 import { fetchWithTimeout, PLATFORM_TIMEOUT_MS } from "../lib/http.js";
 import { tokenCache } from "../lib/token-cache.js";
+import { handshakeFailure } from "../failure.js";
 
 const BASE = process.env.FEISHU_BASE_URL || "https://open.feishu.cn";
 
@@ -116,8 +117,32 @@ export function parseCallback({ raw, headers, credentials }) {
   return { message: messageFromEvent(payload) };
 }
 
-export function createTransport(binding, { fetchImpl = null, createWsClient = null } = {}) {
-  const cred = binding.credentials;
+/**
+ * Onboarding handshake: exchange the submitted app credential for a tenant
+ * token. A revoked/typo'd secret fails here, before a binding exists.
+ */
+export async function verifyCredentials({ credentials, fetchImpl = null } = {}) {
+  let res;
+  try {
+    res = await fetchWithTimeout(
+      `${BASE}/open-apis/auth/v3/tenant_access_token/internal`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ app_id: credentials.appId, app_secret: credentials.appSecret }),
+      },
+      { fetchImpl, timeoutMs: PLATFORM_TIMEOUT_MS },
+    );
+  } catch (err) {
+    throw handshakeFailure("unreachable", err.message);
+  }
+  const j = await res.json().catch(() => ({}));
+  if (j.code !== 0) throw handshakeFailure("invalid-credentials", `tenant_access_token: ${j.code} ${j.msg ?? ""}`.trim());
+  if (!j.tenant_access_token) throw handshakeFailure("invalid-credentials", "tenant_access_token missing");
+  return { ok: true };
+}
+
+export function createTransport(binding, { fetchImpl = null, createWsClient = null } = {}) {  const cred = binding.credentials;
   let ws = null;
   return {
     inboundMode: binding.inboundMode === "long-connection" ? "long-connection" : "callback",
@@ -191,4 +216,5 @@ export default {
   ],
   createTransport,
   parseCallback,
+  verifyCredentials,
 };

@@ -6,8 +6,46 @@
 // a 5xx (failure.js explains why).
 import express from "express";
 import { toPublic } from "./bindings.js";
-import { classifyFailure, describeFailure } from "./failure.js";
+import { classifyFailure, describeFailure, HANDSHAKE_FAILURES } from "./failure.js";
 import { tokenMatches } from "./ids.js";
+
+// Which tenant may this caller act for? A tenant token fixes it; an admin key
+// may name one. Naming another tenant is indistinguishable from "no such target".
+function targetTenant(req, named) {
+  const given = typeof named === "string" ? named.trim() : "";
+  if (req.auth.role === "tenant") {
+    if (given && given !== req.auth.tenantId) return { notFound: true };
+    return { tenantId: req.auth.tenantId };
+  }
+  return { tenantId: given || null };
+}
+
+// Validate a create/onboard payload. Create and onboarding share it so the two
+// entry points cannot accept different shapes (field checks live with the
+// adapter; a credential that is PRESENT but unusable is refused at save time).
+function validateInput(registry, { platform, credentials, subscriberUrl, inboundMode }) {
+  const adapter = registry.get(String(platform ?? ""));
+  if (!adapter) return { status: 400, error: `unknown platform "${platform}"` };
+  if (!credentials || typeof credentials !== "object") {
+    return { status: 400, error: "credentials object is required" };
+  }
+  if (!/^https?:\/\//.test(String(subscriberUrl ?? ""))) {
+    return { status: 400, error: "subscriberUrl must be an http(s) URL" };
+  }
+  const missing = (adapter.credentialFields ?? [])
+    .filter((f) => f.required !== false && !String(credentials[f.key] ?? "").trim())
+    .map((f) => f.key);
+  if (missing.length) return { status: 400, error: `missing credentials: ${missing.join(", ")}` };
+  const modes = adapter.inboundModes ?? ["callback"];
+  // A push-only leg (inbound:false) still needs a binding — that is how you
+  // SEND through it. It simply has no inbound mode.
+  const pushOnly = adapter.outbound.inbound === false || modes.length === 0;
+  const mode = pushOnly ? "none" : (inboundMode ?? modes[0]);
+  if (!pushOnly && !modes.includes(mode)) {
+    return { status: 400, error: `inboundMode must be one of ${modes.join(", ")}` };
+  }
+  return { adapter, mode };
+}
 
 export function createApp({ cfg, store, registry, connections, tickets, log = console, fetchImpl = null }) {
   const app = express();
@@ -61,6 +99,32 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
   // row, so a caller cannot probe for the existence of another tenant's channel.
   const visible = (req, row) => Boolean(req.auth) && (req.auth.role === "admin" || row.tenantId === req.auth.tenantId);
 
+  // The customer pastes this into their platform console, so onboarding answers
+  // the absolute form when the deployment knows its public base.
+  const callbackUrlFor = (row) => {
+    const rel = row.callbackSecret ? `/v1/callbacks/${row.platform}/${row.callbackSecret}` : null;
+    return rel && cfg.publicBaseUrl ? `${cfg.publicBaseUrl}${rel}` : rel;
+  };
+
+  // Handshake BEFORE saving: the adapter's probe really calls the platform with
+  // the submitted credential. Classification is the stable half of the
+  // contract; vendor prose only travels as detail (see failure.js).
+  const runHandshake = async (adapter, credentials) => {
+    if (typeof adapter.verifyCredentials !== "function") {
+      return { ok: false, failure: "unverified", detail: `platform "${adapter.platform}" has no handshake probe` };
+    }
+    try {
+      await adapter.verifyCredentials({ credentials, fetchImpl });
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        failure: HANDSHAKE_FAILURES.includes(err?.failure) ? err.failure : "unreachable",
+        detail: String(err?.message ?? err),
+      };
+    }
+  };
+
   app.get("/health", (req, res) => {
     res.json({ ok: true, bindings: connections.entries.size });
   });
@@ -72,48 +136,74 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
 
   app.post("/v1/bindings", apiAuth, json, async (req, res) => {
     const { platform, tenantId, credentials, subscriberUrl, inboundMode, label, deliveryToken } = req.body ?? {};
-    // Naming another tenant is indistinguishable from "no such target".
-    if (req.auth.role === "tenant" && typeof tenantId === "string" && tenantId.trim() && tenantId.trim() !== req.auth.tenantId) {
-      return res.status(404).json({ error: "not found" });
-    }
-    const adapter = registry.get(String(platform ?? ""));
-    if (!adapter) return res.status(400).json({ error: `unknown platform "${platform}"` });
-    if (!credentials || typeof credentials !== "object") {
-      return res.status(400).json({ error: "credentials object is required" });
-    }
-    if (!/^https?:\/\//.test(String(subscriberUrl ?? ""))) {
-      return res.status(400).json({ error: "subscriberUrl must be an http(s) URL" });
-    }
-    // Field-shape checks live with the adapter, so a credential that is PRESENT
-    // but unusable is refused at save time instead of failing at send time when
-    // someone is waiting for an answer.
-    const missing = (adapter.credentialFields ?? [])
-      .filter((f) => f.required !== false && !String(credentials[f.key] ?? "").trim())
-      .map((f) => f.key);
-    if (missing.length) return res.status(400).json({ error: `missing credentials: ${missing.join(", ")}` });
-    const modes = adapter.inboundModes ?? ["callback"];
-    // A push-only leg (inbound:false) still needs a binding — that is how you
-    // SEND through it. It simply has no inbound mode, and saying "none"
-    // explicitly beats recording a mode the adapter cannot honour.
-    const pushOnly = adapter.outbound.inbound === false || modes.length === 0;
-    const mode = pushOnly ? "none" : (inboundMode ?? modes[0]);
-    if (!pushOnly && !modes.includes(mode)) {
-      return res.status(400).json({ error: `inboundMode must be one of ${modes.join(", ")}` });
-    }
+    const target = targetTenant(req, tenantId);
+    if (target.notFound) return res.status(404).json({ error: "not found" });
+    const v = validateInput(registry, { platform, credentials, subscriberUrl, inboundMode });
+    if (v.error) return res.status(v.status).json({ error: v.error });
 
     const row = await store.create({
-      platform: adapter.platform,
-      // A tenant token fixes the tenant; an admin key may name one in the body.
-      tenantId: req.auth.role === "tenant" ? req.auth.tenantId
-        : (typeof tenantId === "string" && tenantId.trim() ? tenantId.trim() : null),
+      platform: v.adapter.platform,
+      tenantId: target.tenantId,
       credentials,
       subscriberUrl: String(subscriberUrl),
-      inboundMode: mode,
+      inboundMode: v.mode,
       label: label ?? null,
       deliveryToken: typeof deliveryToken === "string" && deliveryToken.length >= 16 ? deliveryToken : null,
     });
     const health = await connections.startBinding(row);
-    res.status(201).json({ ...toPublic(row, { adapter }), health });
+    res.status(201).json({ ...toPublic(row, { adapter: v.adapter }), health });
+  });
+
+  // Self-serve onboarding: handshake, then create or converge on the tenant's
+  // ONE live binding for this platform. Repeat submission keeps the same row and
+  // callback URL — re-submitting the page must not mint a second channel or
+  // silently break the URL already pasted into the customer's console.
+  app.post("/v1/onboarding", apiAuth, json, async (req, res) => {
+    const { platform, tenantId, credentials, subscriberUrl, inboundMode, label, deliveryToken } = req.body ?? {};
+    const target = targetTenant(req, tenantId);
+    if (target.notFound) return res.status(404).json({ error: "not found" });
+    if (!target.tenantId) return res.status(400).json({ error: "tenantId is required for onboarding" });
+    const v = validateInput(registry, { platform, credentials, subscriberUrl, inboundMode });
+    if (v.error) return res.status(v.status).json({ error: v.error });
+
+    const hs = await runHandshake(v.adapter, credentials);
+    if (!hs.ok) {
+      log.warn(`[onboarding] ${v.adapter.platform} for ${target.tenantId}: ${hs.failure} ${hs.detail}`);
+      return res.status(400).json({ error: "handshake failed", failure: hs.failure, detail: hs.detail });
+    }
+
+    const existing = await store.findActive({ platform: v.adapter.platform, tenantId: target.tenantId });
+    const row = existing
+      ? await store.updateCredentials(existing.id, credentials)
+      : await store.create({
+        platform: v.adapter.platform,
+        tenantId: target.tenantId,
+        credentials,
+        subscriberUrl: String(subscriberUrl),
+        inboundMode: v.mode,
+        label: label ?? null,
+        deliveryToken: typeof deliveryToken === "string" && deliveryToken.length >= 16 ? deliveryToken : null,
+      });
+    if (!row) return res.status(409).json({ error: "binding changed while onboarding; retry" });
+    const health = await connections.startBinding(row);
+    res.status(existing ? 200 : 201).json({
+      ...toPublic(row, { adapter: v.adapter }),
+      callbackUrl: callbackUrlFor(row),
+      converged: Boolean(existing),
+      health,
+    });
+  });
+
+  // Rotate the callback path. Immediate by construction: the secret is the
+  // lookup key, so the old URL stops matching the moment it is replaced and the
+  // new one is live on the same binding (no re-registration on our side).
+  app.post("/v1/bindings/:id/rotate-callback", apiAuth, async (req, res) => {
+    const row = await store.get(req.params.id);
+    if (!row || row.disabledAt || !visible(req, row)) return res.status(404).json({ error: "not found" });
+    const rotated = await store.rotateCallback(row.id);
+    if (!rotated) return res.status(409).json({ error: "could not rotate callback" });
+    log.info(`[bindings] ${row.id} (${row.platform}) callback rotated`);
+    res.json({ ...toPublic(rotated, { adapter: registry.get(rotated.platform) }), callbackUrl: callbackUrlFor(rotated) });
   });
 
   app.get("/v1/bindings/:id", apiAuth, async (req, res) => {

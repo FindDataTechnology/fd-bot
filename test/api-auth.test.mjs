@@ -52,9 +52,12 @@ async function boot({ apiToken = TOKEN } = {}) {
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}`;
+  // Tenant surface only accepts a tenant token; boot mints one per test.
+  const { token: tenantToken } = await store.issueTenantToken("tenant-a");
   return {
     base,
     app,
+    tenantToken,
     async close() {
       await new Promise((r) => server.close(r));
       rmSync(dataDir, { recursive: true, force: true });
@@ -96,14 +99,14 @@ test("a wrong token is byte-identical to a missing one", async () => {
 
 // ── 3.3 正确 token → 原行为 ────────────────────────────────────────────────
 
-test("the right token reaches the endpoint as before", async () => {
+test("a tenant token reaches the endpoint as before", async () => {
   const t = await boot();
   try {
     const created = await post(`${t.base}/v1/bindings`,
-      { platform: "stub", credentials: { token: "t" }, subscriberUrl: "http://x.test/h" }, bearer(TOKEN));
+      { platform: "stub", credentials: { token: "t" }, subscriberUrl: "http://x.test/h" }, bearer(t.tenantToken));
     assert.equal(created.status, 201);
     const b = await created.json();
-    const sent = await post(`${t.base}/v1/send`, { bindingId: b.id, chatKey: "c", text: "hi" }, bearer(TOKEN));
+    const sent = await post(`${t.base}/v1/send`, { bindingId: b.id, chatKey: "c", text: "hi" }, bearer(t.tenantToken));
     assert.equal(sent.status, 200);
     assert.deepEqual(await sent.json(), { ok: true });
   } finally {
@@ -111,16 +114,62 @@ test("the right token reaches the endpoint as before", async () => {
   }
 });
 
-// ── 3.4 未配置 → 503，且 /health 仍 200 ────────────────────────────────────
+// ── 3.3b 全局钥不对外：只带部署钥的租户面请求一律被拒 ──────────────────────
 
-test("an unconfigured token refuses with 503 and names the variable", async () => {
+test("the deployment key alone is rejected on every tenant-facing route", async () => {
+  const t = await boot();
+  try {
+    const body = { platform: "stub", credentials: { token: "t" }, subscriberUrl: "http://x.test/h" };
+    for (const [method, path] of [
+      ["POST", "/v1/bindings"],
+      ["POST", "/v1/onboarding"],
+      ["POST", "/v1/send"],
+      ["GET", "/v1/bindings"],
+      ["GET", "/v1/usage"],
+    ]) {
+      const res = await fetch(`${t.base}${path}`, {
+        method,
+        headers: { "content-type": "application/json", ...bearer(TOKEN) },
+        ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+      });
+      assert.equal(res.status, 401, `${method} ${path} must not accept the deployment key`);
+    }
+  } finally {
+    await t.close();
+  }
+});
+
+// ── 3.3c 内部应急路径：部署钥走独立 header 仍然可用 ────────────────────────
+
+test("the internal header carries the deployment key without opening the tenant surface", async () => {
+  const t = await boot();
+  try {
+    const body = { platform: "stub", credentials: { token: "t" }, subscriberUrl: "http://x.test/h" };
+    const internal = { "x-fd-bot-internal-token": TOKEN };
+    const created = await post(`${t.base}/v1/bindings`, body, internal);
+    assert.equal(created.status, 201, "ops can still create bindings in an emergency");
+    assert.equal((await (await fetch(`${t.base}/v1/bindings`, { headers: internal })).json()).length, 1);
+
+    const wrong = await fetch(`${t.base}/v1/bindings`, { headers: { "x-fd-bot-internal-token": "nope" } });
+    assert.equal(wrong.status, 401, "a wrong internal key is refused, not downgraded to tenant auth");
+  } finally {
+    await t.close();
+  }
+});
+
+// ── 3.4 未配置内部钥 → 503，且 /health 仍 200 ──────────────────────────────
+
+test("an unconfigured deployment key refuses internal calls with 503 and names the variable", async () => {
   const t = await boot({ apiToken: "" });
   try {
-    const res = await post(`${t.base}/v1/send`, { bindingId: "b", chatKey: "c", text: "x" }, bearer("anything"));
+    const res = await post(`${t.base}/v1/send`, { bindingId: "b", chatKey: "c", text: "x" },
+      { "x-fd-bot-internal-token": "anything" });
     assert.equal(res.status, 503, "never fail open");
     assert.match(await res.text(), /FD_BOT_API_TOKEN/);
     // 反向断言：同一个实例上探针必须照常
     assert.equal((await fetch(`${t.base}/health`)).status, 200);
+    // 租户 token 不依赖部署钥，仍可用。
+    assert.equal((await fetch(`${t.base}/v1/bindings`, { headers: bearer(t.tenantToken) })).status, 200);
   } finally {
     await t.close();
   }

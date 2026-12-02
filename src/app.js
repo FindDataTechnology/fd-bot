@@ -68,28 +68,36 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
   //     先解析再验等于让未鉴权的请求把内容送进内存与日志路径（design D3）。
   const PROTECTED = ["/v1/bindings", "/v1/send"];
   //
-  // Two callers are accepted: the deployment key (admin, compatibility window)
-  // and a per-tenant token. The tenant token decides scope — a caller can never
-  // name someone else's tenant in the body and get it.
+  // Tenant-facing callers MUST present a per-tenant token; the deployment key
+  // is NOT accepted here (design D3, spec "全局钥不对外"). It survives only as
+  // an internal/emergency credential, carried in a distinct header so a
+  // deploy-token-only request on the tenant surface is refused. The tenant
+  // token decides scope — a caller can never name someone else's tenant in the
+  // body and get it.
+  const INTERNAL_HEADER = "x-fd-bot-internal-token";
   const apiAuth = async (req, res, next) => {
     const expected = String(cfg.apiToken || "");
-    const m = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || "").trim());
-    const given = m ? m[1].trim() : "";
-    if (given) {
-      if (expected && tokenMatches(given, expected)) {
+    const internal = String(req.headers[INTERNAL_HEADER] || "").trim();
+    if (internal) {
+      if (!expected) {
+        return res.status(503).json({
+          error: "internal calls require FD_BOT_API_TOKEN, which this deployment has not set",
+        });
+      }
+      if (tokenMatches(internal, expected)) {
         req.auth = { role: "admin", tenantId: null };
         return next();
       }
+      return res.status(401).json({ error: "unauthorized" });
+    }
+    const m = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || "").trim());
+    const given = m ? m[1].trim() : "";
+    if (given) {
       const tenantId = await store.tenantForToken(given);
       if (tenantId) {
         req.auth = { role: "tenant", tenantId };
         return next();
       }
-    }
-    if (!expected) {
-      return res.status(503).json({
-        error: "this endpoint requires FD_BOT_API_TOKEN, which this deployment has not set",
-      });
     }
     // 缺失与错误同形（同为 401）：不泄露「token 存在但错」。
     return res.status(401).set("WWW-Authenticate", "Bearer").json({ error: "unauthorized" });

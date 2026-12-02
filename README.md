@@ -151,7 +151,7 @@ Pod 与 PG 都钉在同一台工作节点（当日磁盘余量最大的一台，
 
 | 凭据 | 作用域 | 用途 |
 |---|---|---|
-| `FD_BOT_API_TOKEN` | 全部租户 | 部署内应急/运维；兼容窗内保留，租户面不应用它 |
+| `FD_BOT_API_TOKEN` | 全部租户 | 部署内应急/运维，经 `x-fd-bot-internal-token` 头携带；租户面（`Authorization: Bearer`）不认它 |
 | 租户 token（`fd_bot_tenant_tokens`） | 仅该租户 | 正常调用：建/读/删/发，越权一律与「不存在」同形 |
 
 租户 token 只存 sha256，明文只在签发时打印一次：

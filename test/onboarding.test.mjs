@@ -80,9 +80,11 @@ async function boot({ adapters, fetchImpl = null } = {}) {
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}`;
+  const { token } = await store.issueTenantToken("acme");
   return {
     base,
     store,
+    token,
     delivered,
     async close() {
       await new Promise((r) => server.close(r));
@@ -91,10 +93,10 @@ async function boot({ adapters, fetchImpl = null } = {}) {
   };
 }
 
-const post = (url, body, headers = {}) =>
+const post = (url, body, t, headers = {}) =>
   fetch(url, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${ADMIN}`, ...headers },
+    headers: { "content-type": "application/json", authorization: `Bearer ${t.token}`, ...headers },
     body: JSON.stringify(body),
   });
 
@@ -110,14 +112,14 @@ test("3.1 repeated onboarding converges on one binding with the same callback UR
   const { adapter, state } = stubAdapter();
   const t = await boot({ adapters: [adapter] });
   try {
-    const first = await post(`${t.base}/v1/onboarding`, onboardBody());
+    const first = await post(`${t.base}/v1/onboarding`, onboardBody(), t);
     assert.equal(first.status, 201);
     const a = await first.json();
     assert.equal(a.converged, false);
     assert.equal(a.tenantId, "acme");
     assert.match(a.callbackUrl, /^https:\/\/bot\.test\/v1\/callbacks\/stub\//);
 
-    const second = await post(`${t.base}/v1/onboarding`, onboardBody());
+    const second = await post(`${t.base}/v1/onboarding`, onboardBody(), t);
     assert.equal(second.status, 200);
     const b = await second.json();
     assert.equal(b.converged, true);
@@ -135,10 +137,10 @@ test("3.3 rotating the callback kills the old path and activates the new one imm
   const { adapter } = stubAdapter();
   const t = await boot({ adapters: [adapter] });
   try {
-    const created = await (await post(`${t.base}/v1/onboarding`, onboardBody())).json();
+    const created = await (await post(`${t.base}/v1/onboarding`, onboardBody(), t)).json();
     const oldUrl = created.callbackUrl;
 
-    const rotated = await post(`${t.base}/v1/bindings/${created.id}/rotate-callback`, {});
+    const rotated = await post(`${t.base}/v1/bindings/${created.id}/rotate-callback`, {}, t);
     assert.equal(rotated.status, 200);
     const body = await rotated.json();
     assert.notEqual(body.callbackUrl, oldUrl, "rotation must mint a new URL");
@@ -204,7 +206,7 @@ test("4.1 handshake failure classes are distinct and nothing is saved", async ()
     // fake transport so no external platform is required.
     const t = await boot({ adapters: [wecom], fetchImpl: c.fetchImpl });
     try {
-      const res = await post(`${t.base}/v1/onboarding`, body(c.credentials));
+      const res = await post(`${t.base}/v1/onboarding`, body(c.credentials), t);
       const out = await res.json();
       assert.equal(res.status, 400, `${c.name}: handshake failure is not a success`);
       assert.equal(out.error, "handshake failed");
@@ -228,7 +230,7 @@ test("4.1 a passing handshake enables the channel", async () => {
       tenantId: "acme",
       credentials: { corpId: "wx123", corpSecret: "s", agentId: "1", token: "cb-token", encodingAesKey: aesKey },
       subscriberUrl: "https://acme.test/fd-bot/events",
-    });
+    }, t);
     assert.equal(res.status, 201);
     const body = await res.json();
     assert.equal(body.platform, "wecom");

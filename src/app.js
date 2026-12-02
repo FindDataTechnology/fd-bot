@@ -146,6 +146,9 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
     const { platform, tenantId, credentials, subscriberUrl, inboundMode, label, deliveryToken } = req.body ?? {};
     const target = targetTenant(req, tenantId);
     if (target.notFound) return res.status(404).json({ error: "not found" });
+    // Every binding now has an owner (migration 004): refuse unowned creates
+    // here instead of letting the NOT NULL column turn them into a 500.
+    if (!target.tenantId) return res.status(400).json({ error: "tenantId is required" });
     const v = validateInput(registry, { platform, credentials, subscriberUrl, inboundMode });
     if (v.error) return res.status(v.status).json({ error: v.error });
 

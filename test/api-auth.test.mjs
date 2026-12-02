@@ -144,7 +144,8 @@ test("the deployment key alone is rejected on every tenant-facing route", async 
 test("the internal header carries the deployment key without opening the tenant surface", async () => {
   const t = await boot();
   try {
-    const body = { platform: "stub", credentials: { token: "t" }, subscriberUrl: "http://x.test/h" };
+    // Every binding has an owner now (migration 004), including ops-created ones.
+    const body = { platform: "stub", tenantId: "tenant-a", credentials: { token: "t" }, subscriberUrl: "http://x.test/h" };
     const internal = { "x-fd-bot-internal-token": TOKEN };
     const created = await post(`${t.base}/v1/bindings`, body, internal);
     assert.equal(created.status, 201, "ops can still create bindings in an emergency");
@@ -152,6 +153,20 @@ test("the internal header carries the deployment key without opening the tenant 
 
     const wrong = await fetch(`${t.base}/v1/bindings`, { headers: { "x-fd-bot-internal-token": "nope" } });
     assert.equal(wrong.status, 401, "a wrong internal key is refused, not downgraded to tenant auth");
+  } finally {
+    await t.close();
+  }
+});
+
+// ── 7.2 每条 binding 都有归属：无 tenant 的创建被拒（不是 500）─────────────
+
+test("an internal create without a tenant is refused, not turned into a 500", async () => {
+  const t = await boot();
+  try {
+    const body = { platform: "stub", credentials: { token: "t" }, subscriberUrl: "http://x.test/h" };
+    const res = await post(`${t.base}/v1/bindings`, body, { "x-fd-bot-internal-token": TOKEN });
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), /tenantId is required/);
   } finally {
     await t.close();
   }

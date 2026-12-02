@@ -135,16 +135,22 @@ test("a revoked tenant token stops working", async () => {
   }
 });
 
-test("the deployment key still sees everything (compatibility window)", async () => {
+test("the deployment key alone is refused on the tenant surface; the internal header still works", async () => {
   const t = await boot();
   try {
     const acme = (await t.store.issueTenantToken("acme")).token;
     const globex = (await t.store.issueTenantToken("globex")).token;
     await post(`${t.base}/v1/bindings`, shape(), bearer(acme));
     await post(`${t.base}/v1/bindings`, shape(), bearer(globex));
-    const all = await (await fetch(`${t.base}/v1/bindings`, { headers: bearer(ADMIN) })).json();
+
+    // 全局钥不对外：只带部署钥的租户面请求被拒。
+    assert.equal((await fetch(`${t.base}/v1/bindings`, { headers: bearer(ADMIN) })).status, 401);
+
+    // 内网应急：同一把钥走独立 header 仍可跨租户运维。
+    const internal = { "x-fd-bot-internal-token": ADMIN };
+    const all = await (await fetch(`${t.base}/v1/bindings`, { headers: internal })).json();
     assert.equal(all.length, 2);
-    const scoped = await (await fetch(`${t.base}/v1/bindings?tenant=acme`, { headers: bearer(ADMIN) })).json();
+    const scoped = await (await fetch(`${t.base}/v1/bindings?tenant=acme`, { headers: internal })).json();
     assert.equal(scoped.length, 1, "admin may narrow with ?tenant=");
   } finally {
     await t.close();

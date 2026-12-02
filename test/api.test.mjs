@@ -16,9 +16,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const SECRET = "test-media-secret-0123456789";
-// 与 boot() 里的 cfg.apiToken 一致；受保护端点的调用都要带它。
+// 部署级内部钥（应急面）；租户面调用用 boot() 里签发的租户 token。
 const API_TOKEN = "test-api-token-0123456789";
-const auth = { authorization: `Bearer ${API_TOKEN}` };
 
 function stubPlatform({ send = async () => {}, downloadMedia = null } = {}) {
   return {
@@ -71,6 +70,8 @@ async function boot({ send, downloadMedia, registryAdapters } = {}) {
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}`;
+  const { token } = await store.issueTenantToken("tenant-a");
+  const auth = { authorization: `Bearer ${token}` };
   return {
     base,
     cfg,

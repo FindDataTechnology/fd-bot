@@ -105,10 +105,11 @@ async function bootCallback({ maxRecords = 5000 } = {}) {
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}`;
+  const { token } = await store.issueTenantToken("tenant-a");
   const created = await (
     await fetch(`${base}/v1/bindings`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${API_TOKEN}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ platform: "stub", credentials: { token: "t" }, subscriberUrl: "http://sub.test/hook" }),
     })
   ).json();

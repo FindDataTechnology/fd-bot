@@ -240,3 +240,59 @@ test("4.1 a passing handshake enables the channel", async () => {
     await t.close();
   }
 });
+
+test("4.3 /v1/handshake classifies every failure and saves nothing", async () => {
+  const aesKey = crypto.randomBytes(32).toString("base64").replace(/=+$/, "");
+  const creds = { corpId: "wx123", corpSecret: "s", agentId: "1", token: "cb-token", encodingAesKey: aesKey };
+  const cases = [
+    {
+      name: "bad-signature",
+      credentials: { ...creds, encodingAesKey: "not-a-32-byte-key" },
+      fetchImpl: async () => new Response(JSON.stringify({ access_token: "T" }), { status: 200 }),
+    },
+    {
+      name: "unreachable",
+      credentials: creds,
+      fetchImpl: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:443"); },
+    },
+    {
+      name: "invalid-credentials",
+      credentials: creds,
+      fetchImpl: async () => new Response(JSON.stringify({ errcode: 40001, errmsg: "invalid credential" }), { status: 200 }),
+    },
+  ];
+
+  for (const c of cases) {
+    const t = await boot({ adapters: [wecom], fetchImpl: c.fetchImpl });
+    try {
+      const res = await post(`${t.base}/v1/handshake`, { platform: "wecom", credentials: c.credentials }, t);
+      const out = await res.json();
+      assert.equal(res.status, 400, `${c.name}: a failed probe is not a success`);
+      assert.equal(out.error, "handshake failed");
+      assert.equal(out.failure, c.name);
+      assert.ok(out.detail, `${c.name}: the page needs a reason`);
+      assert.equal((await t.store.list()).length, 0, `${c.name}: a probe must never save`);
+    } finally {
+      await t.close();
+    }
+  }
+});
+
+test("4.3 /v1/handshake is green for a working credential", async () => {
+  const fetchImpl = async () =>
+    new Response(JSON.stringify({ errcode: 0, access_token: "T", expires_in: 7200 }), { status: 200 });
+  const t = await boot({ adapters: [wecom], fetchImpl });
+  try {
+    const aesKey = crypto.randomBytes(32).toString("base64").replace(/=+$/, "");
+    const res = await post(
+      `${t.base}/v1/handshake`,
+      { platform: "wecom", credentials: { corpId: "wx123", corpSecret: "s", agentId: "1", token: "t", encodingAesKey: aesKey } },
+      t,
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal((await t.store.list()).length, 0);
+  } finally {
+    await t.close();
+  }
+});

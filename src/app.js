@@ -142,6 +142,25 @@ export function createApp({ cfg, store, registry, connections, tickets, log = co
     res.json(registry.capabilities());
   });
 
+  // Probe-only handshake: lets a caller's onboarding page show an actionable
+  // "fix this credential" hint BEFORE anything is saved. Same classification
+  // as /v1/onboarding; writes nothing.
+  app.post("/v1/handshake", apiAuth, json, async (req, res) => {
+    const { platform, credentials } = req.body ?? {};
+    const adapter = registry.get(String(platform ?? ""));
+    if (!adapter) return res.status(400).json({ error: `unknown platform "${platform}"` });
+    if (!credentials || typeof credentials !== "object") {
+      return res.status(400).json({ error: "credentials object is required" });
+    }
+    const missing = (adapter.credentialFields ?? [])
+      .filter((f) => f.required !== false && !String(credentials[f.key] ?? "").trim())
+      .map((f) => f.key);
+    if (missing.length) return res.status(400).json({ error: `missing credentials: ${missing.join(", ")}` });
+    const hs = await runHandshake(adapter, credentials);
+    if (!hs.ok) return res.status(400).json({ error: "handshake failed", failure: hs.failure, detail: hs.detail });
+    res.json({ ok: true });
+  });
+
   app.post("/v1/bindings", apiAuth, json, async (req, res) => {
     const { platform, tenantId, credentials, subscriberUrl, inboundMode, label, deliveryToken } = req.body ?? {};
     const target = targetTenant(req, tenantId);

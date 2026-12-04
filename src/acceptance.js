@@ -22,6 +22,11 @@ import crypto from "node:crypto";
 
 const DONE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
+// The one idempotency key every delivery path uses (live, retry, restart
+// replay). Derived from the persisted record, so a retry or a replay after a
+// restart sends the same key and the subscriber can dedupe.
+export const deliveryKey = (record) => record?.key ?? record?.id;
+
 export function createAcceptance({ dir, now = Date.now, maxRecords = Number(process.env.FD_BOT_ACCEPTANCE_MAX) || 5000 }) {
   const root = dir ?? path.join(process.cwd(), "data", "acceptance");
   if (!existsSync(root)) mkdirSync(root, { recursive: true, mode: 0o700 });

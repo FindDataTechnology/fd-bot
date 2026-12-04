@@ -9,7 +9,7 @@ import http from "node:http";
 import { loadConfig, configProblems } from "./config.js";
 import { createRegistry } from "./registry.js";
 import { createStore } from "./bindings.js";
-import { createAcceptance } from "./acceptance.js";
+import { createAcceptance, deliveryKey } from "./acceptance.js";
 import { createDeliverer } from "./deliverer.js";
 import { createTickets, buildEnvelope } from "./envelope.js";
 import { createConnectionManager } from "./connections.js";
@@ -84,7 +84,7 @@ for (const rec of resumed) {
       envelope,
       subscriberUrl: row.subscriberUrl,
       deliveryToken: row.deliveryToken,
-      idempotencyKey: rec.key ?? rec.id,
+      idempotencyKey: deliveryKey(rec),
     });
     if (result.ok) acceptance.markDone(rec.id);
     else acceptance.markFailed(rec.id, `${result.status}`);
@@ -112,7 +112,7 @@ for (const rec of acceptance.all().filter((r) => r.state === "dispatched")) {
       envelope,
       subscriberUrl: row.subscriberUrl,
       deliveryToken: row.deliveryToken,
-      idempotencyKey: rec.key ?? rec.id,
+      idempotencyKey: deliveryKey(rec),
     });
     if (result.ok) acceptance.markDone(rec.id, "replayed after restart");
     else acceptance.markFailed(rec.id, `replay failed: ${result.status}`);

@@ -7,6 +7,8 @@
 // "lose this state and the next answer cannot be delivered" table to persist
 // (contrast paas `bot_reply_windows`).
 
+import { deliveryKey } from "./acceptance.js";
+
 export function createConnectionManager({ store, registry, acceptance, deliverer, buildEnvelope, tickets, log = console, onChange = null }) {
   const entries = new Map(); // bindingId -> { transport, binding, state, backoffMs, reconnectTimer, stopped }
 
@@ -84,7 +86,12 @@ export function createConnectionManager({ store, registry, acceptance, deliverer
     void store.bumpInbound?.(binding.id);
     // Deliberately not awaited by callers that must answer the platform fast.
     void deliverer
-      .deliver({ envelope, subscriberUrl: binding.subscriberUrl, deliveryToken: binding.deliveryToken })
+      .deliver({
+        envelope,
+        subscriberUrl: binding.subscriberUrl,
+        deliveryToken: binding.deliveryToken,
+        idempotencyKey: deliveryKey(accepted.record),
+      })
       .then((result) => {
         if (result.ok) acceptance.markDone(accepted.record.id);
         else acceptance.markFailed(accepted.record.id, `${result.status} ${result.detail ?? ""}`.trim());
